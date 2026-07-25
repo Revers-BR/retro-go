@@ -705,6 +705,8 @@ void applications_init(void)
     application("Outrun", "cannonball", "ball", "cannonball", 0);
     application("Classicube", "classicube", "sh", "classicube", 0);
     application("Celeste", "celeste", "p8", "celeste", 0);
+    application("Pico-8", "pico8", "p8 png", "fake-08", 0);
+
 
 
     // Special app to bootstrap native esp32 binaries from the SD card
