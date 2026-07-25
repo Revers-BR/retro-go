@@ -1,6 +1,192 @@
 #include "rg_system.h"
 #include "rg_input.h"
 
+#ifdef RG_GPIO_TOUCH_CS
+#include <stdio.h>
+#include <driver/gpio.h>
+#include <driver/spi_master.h>
+#include <esp_log.h>
+#include "rg_system.h"
+
+static const char *TAG = "TOUCH_DEBUG";
+static spi_device_handle_t touch_spi = NULL;
+
+/* ── 1. Inicialização do Barramento SPI e do Pino IRQ ─────────────── */
+void rg_touch_init(void)
+{
+    ESP_LOGW(TAG, "=== Inicializando Touch XPT2046 ===");
+    ESP_LOGW(TAG, "Pinos configurados: SCLK=%d, MOSI=%d, MISO=%d, CS=%d, IRQ=%d",
+             RG_GPIO_TOUCH_SCLK, RG_GPIO_TOUCH_MOSI, RG_GPIO_TOUCH_MISO, 
+             RG_GPIO_TOUCH_CS, RG_GPIO_TOUCH_IRQ);
+
+    // Configura pino IRQ como Entrada com Pull-up
+    gpio_config_t irq_cfg = {
+        .pin_bit_mask = (1ULL << RG_GPIO_TOUCH_IRQ),
+        .mode = GPIO_MODE_INPUT,
+        .pull_up_en = GPIO_PULLUP_ENABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE,
+    };
+    esp_err_t err_gpio = gpio_config(&irq_cfg);
+    ESP_LOGW(TAG, "Configuracao do GPIO IRQ: %s", esp_err_to_name(err_gpio));
+
+    int irq_initial = gpio_get_level(RG_GPIO_TOUCH_IRQ);
+    ESP_LOGW(TAG, "Estado inicial do pino IRQ: %d (esperado: 1 quando solto)", irq_initial);
+
+    // Configura o barramento SPI
+    spi_bus_config_t buscfg = {
+        .sclk_io_num = RG_GPIO_TOUCH_SCLK,
+        .mosi_io_num = RG_GPIO_TOUCH_MOSI,
+        .miso_io_num = RG_GPIO_TOUCH_MISO,
+        .quadwp_io_num = -1,
+        .quadhd_io_num = -1,
+        .max_transfer_sz = 32,
+    };
+    esp_err_t err_bus = spi_bus_initialize(SPI2_HOST, &buscfg, SPI_DMA_CH_AUTO);
+    ESP_LOGW(TAG, "Inicializacao do Barramento SPI2: %s", esp_err_to_name(err_bus));
+
+    // Configura o dispositivo XPT2046
+    spi_device_interface_config_t devcfg = {
+        .clock_speed_hz = 2 * 1000 * 1000, // 2 MHz
+        .mode = 0,                          // SPI Mode 0
+        .spics_io_num = RG_GPIO_TOUCH_CS,
+        .queue_size = 1,
+    };
+    esp_err_t err_dev = spi_bus_add_device(SPI2_HOST, &devcfg, &touch_spi);
+    ESP_LOGW(TAG, "Adicao do Dispositivo SPI: %s", esp_err_to_name(err_dev));
+
+    if (err_dev == ESP_OK) {
+        ESP_LOGW(TAG, "=== Touch Inicializado com Sucesso! ===");
+    } else {
+        ESP_LOGE(TAG, "=== FALHA ao Inicializar o Touch! ===");
+    }
+}
+
+/* ── 2. Leitura dos Valores Brutos e Conversão de Coordenadas ─────── */
+static bool read_touch(int *x, int *y)
+{
+    if (!touch_spi) {
+        ESP_LOGE(TAG, "read_touch chamado mas touch_spi e NULL!");
+        return false;
+    }
+
+    int irq_level = gpio_get_level(RG_GPIO_TOUCH_IRQ);
+
+    // Print periódico para saber se a função está sendo chamada (a cada ~2 segundos)
+    static uint32_t last_idle_log = 0;
+    uint32_t now = esp_log_timestamp();
+    if (irq_level != 0) {
+        if (now - last_idle_log > 2000) {
+            ESP_LOGD(TAG, "Aguardando toque... IRQ nivel atual = %d", irq_level);
+            last_idle_log = now;
+        }
+        return false; // Nenhum toque detectado (IRQ em HIGH)
+    }
+
+    // ── Leitura do Eixo X ──
+    uint8_t tx_data_x[3] = {0xD0, 0x00, 0x00};
+    uint8_t rx_data_x[3] = {0};
+    spi_transaction_t t_x = {
+        .length = 24,
+        .tx_buffer = tx_data_x,
+        .rx_buffer = rx_data_x
+    };
+    spi_device_polling_transmit(touch_spi, &t_x);
+    int raw_x = ((rx_data_x[1] << 8) | rx_data_x[2]) >> 3;
+
+    // ── Leitura do Eixo Y ──
+    uint8_t tx_data_y[3] = {0x90, 0x00, 0x00};
+    uint8_t rx_data_y[3] = {0};
+    spi_transaction_t t_y = {
+        .length = 24,
+        .tx_buffer = tx_data_y,
+        .rx_buffer = rx_data_y
+    };
+    spi_device_polling_transmit(touch_spi, &t_y);
+    int raw_y = ((rx_data_y[1] << 8) | rx_data_y[2]) >> 3;
+
+    // ── Filtro de Ruído ──
+    if (raw_x < 200 || raw_x > 3900 || raw_y < 200 || raw_y > 3900) {
+        ESP_LOGW(TAG, "REJEITADO pelo filtro! Raw X (%d) ou Raw Y (%d) fora do limite [200-3900]", 
+                 raw_x, raw_y);
+        return false;
+    }
+
+    // ── Mapeamento ADC para Pixel (320x240) ──
+    int calc_x = (raw_x - 264) * 240 / (3532 - 264);
+    int calc_y = (raw_y - 275) * 320 / (3620 - 275);
+
+    // ── Clamping ──
+    if (calc_x < 0) {
+        calc_x = 0;
+    } else if (calc_x >= 240) {
+        calc_x = 239;
+    }
+
+    if (calc_y < 0) {
+        calc_y = 0;
+    } else if (calc_y >= 320) {
+        calc_y = 319;
+    }
+
+    *x = calc_x;
+    *y = calc_y;
+
+    return true;
+}
+
+// Função auxiliar para verificar se o toque está dentro do retângulo (X, Y, Largura, Altura)
+static inline bool point_in_rect(int tx, int ty, int x, int y, int w, int h)
+{
+    return (tx >= x && tx < (x + w) && ty >= y && ty < (y + h));
+}
+
+/* ── Mapeamento do Touch com Precisão Exata nos Quadrados ───────── */
+uint32_t rg_touch_read_buttons(void)
+{
+    uint32_t state = 0;
+    int tx, ty;
+
+    if (read_touch(&tx, &ty)) {
+        
+        // 1. TOPO DA TELA: SELECT, MENU, START
+        if (point_in_rect(tx, ty, 10, 2, 60, 20)) {
+            state |= RG_KEY_SELECT;
+        } 
+        else if (point_in_rect(tx, ty, 90, 2, 60, 20)) {
+            state |= RG_KEY_MENU;
+        } 
+        else if (point_in_rect(tx, ty, 170, 2, 60, 20)) {
+            state |= RG_KEY_START;
+        }
+
+        // 2. D-PAD VIRTUAL (Esquerda)
+        else if (point_in_rect(tx, ty, 45, 200, 30, 25)) {
+            state |= RG_KEY_UP;
+        } 
+        else if (point_in_rect(tx, ty, 45, 255, 30, 25)) {
+            state |= RG_KEY_DOWN;
+        } 
+        else if (point_in_rect(tx, ty, 15, 225, 30, 25)) {
+            state |= RG_KEY_LEFT;
+        } 
+        else if (point_in_rect(tx, ty, 75, 225, 30, 25)) {
+            state |= RG_KEY_RIGHT;
+        }
+
+        // 3. BOTÕES A e B (Direita)
+        else if (point_in_rect(tx, ty, 125, 235, 45, 45)) {
+            state |= RG_KEY_B;
+        } 
+        else if (point_in_rect(tx, ty, 180, 210, 45, 45)) {
+            state |= RG_KEY_A;
+        }
+    }
+
+    return state;
+}
+#endif
+
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
@@ -193,6 +379,10 @@ bool rg_input_read_gamepad_raw(uint32_t *out)
 {
     uint32_t state = 0;
 
+    #if defined(RG_GPIO_TOUCH_CS)
+    state = rg_touch_read_buttons();
+#endif
+
 #if defined(RG_GAMEPAD_ADC_MAP)
     static int old_adc_values[RG_COUNT(keymap_adc)];
     for (size_t i = 0; i < RG_COUNT(keymap_adc); ++i)
@@ -353,6 +543,11 @@ static void input_task(void *arg)
 
 void rg_input_init(void)
 {
+
+    #if defined(RG_GPIO_TOUCH_CS)
+    rg_touch_init();
+#endif
+
     RG_ASSERT(!input_task_running, "Input already initialized!");
 
 #if defined(RG_GAMEPAD_ADC_MAP)
