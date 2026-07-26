@@ -1,5 +1,6 @@
 set(COMPONENT_SRCDIRS ".")
 set(COMPONENT_ADD_INCLUDEDIRS ".")
+set(RG_ENABLE_NETWORKING 0)
 register_component()
 rg_setup_compile_options(-O2 -Wno-error=format -Wno-error=char-subscripts)
 

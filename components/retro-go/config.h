@@ -36,6 +36,8 @@
 #include "targets/vmu-s3/config.h"
 #elif defined(RG_TARGET_T_HMI)
 #include "targets/t-hmi/config.h"
+#elif defined(RG_TARGET_CARDPUTER)
+#include "targets/cardputer/config.h"
 #else
 #warning "No target defined. Defaulting to ODROID-GO."
 #include "targets/odroid-go/config.h"

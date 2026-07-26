@@ -1,12 +1,11 @@
 #include "rg_system.h"
 #include "rg_input.h"
+#include <esp_log.h>
 
 #ifdef RG_GPIO_TOUCH_CS
 #include <stdio.h>
 #include <driver/gpio.h>
 #include <driver/spi_master.h>
-#include <esp_log.h>
-#include "rg_system.h"
 
 static const char *TAG = "TOUCH_DEBUG";
 static spi_device_handle_t touch_spi = NULL;
@@ -375,12 +374,160 @@ bool rg_input_read_battery_raw(rg_battery_t *out)
     return true;
 }
 
+#if defined(CARDPUTER_V11)
+
+static const gpio_num_t row_pins[3] = {
+    GPIO_NUM_8,
+    GPIO_NUM_9,
+    GPIO_NUM_11,
+};
+
+static const gpio_num_t col_pins[7] = {
+    GPIO_NUM_13,
+    GPIO_NUM_15,
+    GPIO_NUM_3,
+    GPIO_NUM_4,
+    GPIO_NUM_5,
+    GPIO_NUM_6,
+    GPIO_NUM_7,
+};
+
+typedef struct {
+    uint8_t even;
+    uint8_t odd;
+} xmap_t;
+
+static const xmap_t X_map[7] = {
+    {0,1},
+    {2,3},
+    {4,5},
+    {6,7},
+    {8,9},
+    {10,11},
+    {12,13},
+};
+
+static bool input_is_initialized = false;
+
+void rg_input_init_cardputer(void)
+{
+    gpio_config_t out = {
+        .pin_bit_mask = 0,
+        .mode = GPIO_MODE_OUTPUT,
+        .pull_up_en = GPIO_PULLUP_DISABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE,
+    };
+
+    for (int i = 0; i < 3; i++)
+        out.pin_bit_mask |= (1ULL << row_pins[i]);
+
+    gpio_config(&out);
+
+    for (int i = 0; i < 3; i++)
+        gpio_set_level(row_pins[i], 0);
+
+    gpio_config_t in = {
+        .pin_bit_mask = 0,
+        .mode = GPIO_MODE_INPUT,
+        .pull_up_en = GPIO_PULLUP_ENABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE,
+    };
+
+    for (int i = 0; i < 7; i++)
+        in.pin_bit_mask |= (1ULL << col_pins[i]);
+
+    gpio_config(&in);
+
+    input_is_initialized = true;
+}
+
+uint32_t rg_input_read(void)
+{
+    if (!input_is_initialized)
+        rg_input_init_cardputer();
+
+    uint32_t keys = 0;
+
+    for (int i = 0; i < 8; i++)
+    {
+        gpio_set_level(row_pins[0], (i >> 0) & 1);
+        gpio_set_level(row_pins[1], (i >> 1) & 1);
+        gpio_set_level(row_pins[2], (i >> 2) & 1);
+
+        esp_rom_delay_us(5);
+
+        for (int j = 0; j < 7; j++)
+        {
+            if (gpio_get_level(col_pins[j]))
+                continue;
+
+            int y_scan = (i > 3) ? (i - 4) : i;
+            int row = 3 - y_scan;
+
+            int col = (i > 3)
+                    ? X_map[j].even
+                    : X_map[j].odd;
+
+            // -------- Retro-Go --------
+
+            // Tab (Menu)
+            if (row == 1 && col == 0)
+                keys |= RG_KEY_MENU;
+
+            // W
+            if (row == 1 && col == 2)
+                keys |= RG_KEY_UP;
+
+            // A
+            if (row == 2 && col == 2)
+                keys |= RG_KEY_LEFT;
+
+            // S
+            if (row == 2 && col == 3)
+                keys |= RG_KEY_DOWN;
+
+            // D
+            if (row == 2 && col == 4)
+                keys |= RG_KEY_RIGHT;
+
+            // J
+            if (row == 2 && col == 8)
+                keys |= RG_KEY_B;
+
+            // K
+            if (row == 2 && col == 9)
+                keys |= RG_KEY_A;
+
+            // Enter
+            if (row == 2 && col == 13)
+                keys |= RG_KEY_START;
+
+            // Esc (Fn)
+            if (row == 2 && col == 0)
+                keys |= RG_KEY_SELECT;
+
+#ifdef RG_LOG_INPUT
+            RG_LOGD(TAG, "row=%d col=%d", row, col);
+#endif
+        }
+    }
+
+    return keys;
+}
+#endif
+
 bool rg_input_read_gamepad_raw(uint32_t *out)
 {
     uint32_t state = 0;
 
-    #if defined(RG_GPIO_TOUCH_CS)
+#if defined(RG_GPIO_TOUCH_CS)
     state = rg_touch_read_buttons();
+#endif
+
+#if defined(CARDPUTER_V11)
+    state = rg_input_read();
 #endif
 
 #if defined(RG_GAMEPAD_ADC_MAP)
@@ -544,8 +691,12 @@ static void input_task(void *arg)
 void rg_input_init(void)
 {
 
-    #if defined(RG_GPIO_TOUCH_CS)
+#if defined(RG_GPIO_TOUCH_CS)
     rg_touch_init();
+#endif
+
+#if defined(CARDPUTER_V11)
+    rg_input_init_cardputer();
 #endif
 
     RG_ASSERT(!input_task_running, "Input already initialized!");

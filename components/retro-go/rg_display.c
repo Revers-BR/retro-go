@@ -50,6 +50,8 @@ static inline uint16_t *lcd_get_buffer_ptr(int left, int top);
 #include "drivers/display/ili9341_buffered.h"
 #elif RG_SCREEN_DRIVER == 2 /* ST7796S i80 parallel */
 #include "drivers/display/st7789_i80.h"
+#elif RG_SCREEN_DRIVER == 3 /* ST7789 */
+#include "drivers/display/st7789.h"
 #elif RG_SCREEN_DRIVER == 99
 #include "drivers/display/sdl2.h"
 #else
