@@ -126,6 +126,158 @@ IRAM_ATTR void esp_panic_putchar_hook(char c)
     logbuf_putc(&panicTrace, c);
 }
 
+#if defined(ESP_PLATFORM)
+// Apps do Retro-Go sao identificados pelo nome do projeto gravado no .bin (esp_app_desc), e nao pelo
+// nome da particao. Assim funciona sob outros launchers (ex.: bmorcelli/Launcher) que nomeiam as particoes.
+static bool partition_project_is(const esp_partition_t *part, const char *name)
+{
+    esp_app_desc_t desc;
+    return esp_ota_get_partition_description(part, &desc) == ESP_OK && strncmp(desc.project_name, name, sizeof(desc.project_name)) == 0;
+}
+
+static const esp_partition_t *find_partition_by_project(const char *name)
+{
+    esp_partition_iterator_t it = esp_partition_find(ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_ANY, NULL);
+    const esp_partition_t *found = NULL;
+    for (; it && !found; it = esp_partition_next(it))
+    {
+        const esp_partition_t *part = esp_partition_get(it);
+        if (partition_project_is(part, name))
+            found = part;
+    }
+    esp_partition_iterator_release(it);
+    return found;
+}
+
+#ifdef RG_SD_APPS_PATH
+#define SETTING_SLOT_APP "SlotApp"
+#define SETTING_LAUNCHER_PART "LauncherPart"
+
+// Apps que podem ocupar (e ser sobrescritos em) o slot compartilhado
+static const char *const sd_slot_apps[] = {
+    "retro-core", "snes9x", "gwenesis", "fmsx", "gbsp", "prboom-go", "duke3d-go",
+    "cannonball", "classicube", "celeste", "fake-08",
+};
+
+static bool sd_app_path(const char *app, char *out, size_t len)
+{
+    return app && snprintf(out, len, RG_SD_APPS_PATH "/%s.bin", app) < (int)len;
+}
+
+// Slot = particao "slot" se existir; senao qualquer particao OTA (nao em execucao) que ja contenha
+// um emulador do Retro-Go. Nunca escolhe o launcher nem apps de terceiros.
+static const esp_partition_t *sd_find_slot(void)
+{
+    const esp_partition_t *running = esp_ota_get_running_partition();
+#ifdef RG_SD_SLOT_LABEL
+    const esp_partition_t *slot = esp_partition_find_first(ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_ANY, RG_SD_SLOT_LABEL);
+    if (slot && slot != running)
+        return slot;
+#endif
+    esp_partition_iterator_t it = esp_partition_find(ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_ANY, NULL);
+    const esp_partition_t *found = NULL;
+    for (; it && !found; it = esp_partition_next(it))
+    {
+        const esp_partition_t *part = esp_partition_get(it);
+        if (part == running || part->subtype < ESP_PARTITION_SUBTYPE_APP_OTA_MIN || part->subtype > ESP_PARTITION_SUBTYPE_APP_OTA_MAX)
+            continue;
+        for (size_t i = 0; i < RG_COUNT(sd_slot_apps); ++i)
+            if (partition_project_is(part, sd_slot_apps[i]))
+                found = part;
+    }
+    esp_partition_iterator_release(it);
+    return found;
+}
+
+static const esp_partition_t *sd_load_app(const char *app)
+{
+    char path[RG_PATH_MAX];
+    if (!sd_app_path(app, path, sizeof(path)))
+        return NULL;
+
+    const esp_partition_t *slot = sd_find_slot();
+    if (!slot)
+    {
+        RG_LOGE("No slot available to load '%s' (install one Retro-Go emulator first)", app);
+        return NULL;
+    }
+
+    rg_stat_t st = rg_storage_stat(path);
+    if (!st.is_file || st.size < 1024 || st.size > slot->size)
+    {
+        RG_LOGE("App '%s' missing on SD or larger than slot (%d > %d)", path, (int)st.size, (int)slot->size);
+        return NULL;
+    }
+
+    // Se o slot ja contem exatamente esse app (mesmo nome, tamanho e data), nao regrava
+    char sig[96];
+    snprintf(sig, sizeof(sig), "%s:%u:%lld", app, (unsigned)st.size, (long long)st.mtime);
+    char *cached = rg_settings_get_string(NS_BOOT, SETTING_SLOT_APP, "");
+    bool same = cached && strcmp(cached, sig) == 0 && partition_project_is(slot, app);
+    free(cached);
+    if (same)
+        return slot;
+
+    FILE *fp = fopen(path, "rb");
+    if (!fp)
+        return NULL;
+
+    rg_gui_draw_message("Loading %s from SD...", app);
+    // Invalida antes de gravar: se faltar energia no meio, nao confiamos no slot
+    rg_settings_set_string(NS_BOOT, SETTING_SLOT_APP, "");
+    rg_settings_commit();
+
+    esp_ota_handle_t handle;
+    if (esp_ota_begin(slot, st.size, &handle) != ESP_OK)
+    {
+        fclose(fp);
+        return NULL;
+    }
+    const size_t chunk = 16 * 1024;
+    uint8_t *buf = malloc(chunk);
+    bool ok = buf != NULL;
+    for (size_t done = 0; ok && done < st.size;)
+    {
+        size_t n = fread(buf, 1, chunk, fp);
+        if (n == 0 || esp_ota_write(handle, buf, n) != ESP_OK)
+            ok = false;
+        done += n;
+    }
+    free(buf);
+    fclose(fp);
+    if (esp_ota_end(handle) != ESP_OK || !ok)
+    {
+        RG_LOGE("Failed to flash '%s' to slot", path);
+        return NULL;
+    }
+    rg_settings_set_string(NS_BOOT, SETTING_SLOT_APP, sig);
+    rg_settings_commit();
+    return slot;
+}
+#endif
+
+static const esp_partition_t *find_app_partition(const char *label)
+{
+    if (!label)
+        return NULL;
+    const esp_partition_t *part = esp_partition_find_first(ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_ANY, label);
+    if (!part)
+        part = find_partition_by_project(label);
+#ifdef RG_SD_APPS_PATH
+    if (!part && strcmp(label, RG_APP_LAUNCHER) == 0)
+    {
+        char *saved = rg_settings_get_string(NS_BOOT, SETTING_LAUNCHER_PART, "");
+        if (saved && *saved)
+            part = esp_partition_find_first(ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_ANY, saved);
+        free(saved);
+    }
+    else if (!part)
+        part = sd_load_app(label);
+#endif
+    return part;
+}
+#endif
+
 static bool update_boot_config(const char *partition, const char *name, const char *args, int save_slot, uint32_t flags)
 {
     if (app.initialized)
@@ -141,17 +293,25 @@ static bool update_boot_config(const char *partition, const char *name, const ch
         rg_storage_delete(RG_BASE_PATH_CONFIG "/boot.json");
     }
 #if defined(ESP_PLATFORM)
-    // Check if the OTA settings are already correct, and if so do not call esp_ota_set_boot_partition
-    // This is simply to avoid an unecessary flash write...
-    const esp_partition_t *current = esp_ota_get_boot_partition();
-    if (partition && (!current || strncmp(current->label, partition, 16) != 0))
+    if (partition)
     {
-        esp_err_t err = esp_ota_set_boot_partition(esp_partition_find_first(
-                ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_ANY, partition));
-        if (err != ESP_OK)
+        const esp_partition_t *target = find_app_partition(partition);
+        if (!target)
         {
-            RG_LOGE("esp_ota_set_boot_partition returned 0x%02X!", err);
+            RG_LOGE("Application partition '%s' not found!", partition);
             return false;
+        }
+        // Check if the OTA settings are already correct, and if so do not call esp_ota_set_boot_partition
+        // This is simply to avoid an unecessary flash write...
+        const esp_partition_t *current = esp_ota_get_boot_partition();
+        if (!current || current->address != target->address)
+        {
+            esp_err_t err = esp_ota_set_boot_partition(target);
+            if (err != ESP_OK)
+            {
+                RG_LOGE("esp_ota_set_boot_partition returned 0x%02X!", err);
+                return false;
+            }
         }
     }
 #endif
@@ -537,6 +697,15 @@ rg_app_t *rg_system_init(const rg_config_t *config)
     rg_system_set_tick_rate(app.tickRate);
     rg_system_set_timezone(rg_settings_get_string(NS_GLOBAL, SETTING_TIMEZONE, "EST+5"));
     rg_system_load_time();
+
+#if defined(ESP_PLATFORM) && defined(RG_SD_APPS_PATH)
+    if (app.isLauncher)
+    {
+        const esp_partition_t *self = esp_ota_get_running_partition();
+        if (self)
+            rg_settings_set_string(NS_BOOT, SETTING_LAUNCHER_PART, self->label);
+    }
+#endif
 
     if (app.bootFlags & RG_BOOT_ONCE)
         update_boot_config(RG_APP_LAUNCHER, NULL, NULL, 0, 0);
@@ -961,7 +1130,15 @@ void rg_system_switch_app(const char *partition, const char *name, const char *a
 bool rg_system_have_app(const char *app)
 {
 #if defined(ESP_PLATFORM)
-    return esp_partition_find_first(ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_ANY, app) != NULL;
+    if (esp_partition_find_first(ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_ANY, app) != NULL ||
+        find_partition_by_project(app) != NULL)
+        return true;
+#ifdef RG_SD_APPS_PATH
+    char path[RG_PATH_MAX];
+    return sd_app_path(app, path, sizeof(path)) && rg_storage_stat(path).is_file && sd_find_slot() != NULL;
+#else
+    return false;
+#endif
 #elif defined(RG_TARGET_SDL2)
     char exe[strlen(app) + 5];
     sprintf(exe, "%s.exe", app);

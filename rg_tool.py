@@ -104,6 +104,31 @@ def build_image(apps, output_file, img_type="odroid", fatsize=0, target="unknown
     run(args)
 
 
+SD_SLOT_SIZE = 0x180000  # particao compartilhada "slot" (maior emulador deve caber)
+
+def build_sd(apps, target):
+    """Imagem so com launcher + slot; os demais apps vao como .bin para o SD."""
+    out_dir = os.path.join("sd", "retro-go", "apps")
+    os.makedirs(out_dir, exist_ok=True)
+    for app in apps:
+        if app == "launcher":
+            continue
+        shutil.copy(os.path.join(app, "build", app + ".bin"), os.path.join(out_dir, app + ".bin"))
+        print(f"  -> {out_dir}/{app}.bin")
+    img_file = ("%s_%s_%s.img" % (PROJECT_NAME, PROJECT_VER, target)).lower()
+    launcher_bin = os.path.join("launcher", "build", "launcher.bin")
+    bootloader = os.path.join(os.getcwd(), "launcher", "build", "bootloader", "bootloader.bin")
+    if not os.path.exists(bootloader):
+        run([IDF_PY, "bootloader"], cwd=os.path.join(os.getcwd(), "launcher"))
+    args = [MKFW_PY, "--type", IDF_TARGET, "--name", PROJECT_NAME, "--icon", PROJECT_ICON, "--version", PROJECT_VER,
+            "--target", target, "--bootloader", bootloader, img_file,
+            "0", "16", str(PROJECT_APPS["launcher"][2]), "launcher", launcher_bin,
+            "0", "17", str(SD_SLOT_SIZE), "slot", "none"]
+    run(args)
+    print(f"Copie a pasta 'sd/' para o cartao SD e grave '{img_file}' em 0x0.")
+    print("Para o bmorcelli/Launcher: instale launcher/build/launcher.bin pelo menu SD; os apps ficam em /retro-go/apps.")
+
+
 def clean_app(app):
     print("Cleaning up app '%s'..." % app)
     try:
@@ -121,7 +146,7 @@ def clean_app(app):
 def build_app(app, device_type, with_profiling=False, no_networking=False, is_release=False):
     # To do: clean up if any of the flags changed since last build
     print("Building app '%s'" % app)
-    args = [IDF_PY, "app"]
+    args = [IDF_PY, "--ccache", "app"] if shutil.which("ccache") and os.getenv("RG_TOOL_CCACHE", "0") == "1" else [IDF_PY, "app"]
     args.append(f"-DRG_PROJECT_APP={app}")
     args.append(f"-DRG_PROJECT_VER={PROJECT_VER}")
     args.append(f"-DRG_BUILD_TARGET=RG_TARGET_{re.sub(r'[^A-Z0-9]', '_', device_type.upper())}")
@@ -170,7 +195,7 @@ def monitor_app(app, port, baudrate=115200):
 parser = argparse.ArgumentParser(description="Retro-Go build tool")
 parser.add_argument(
 # To do: Learn to use subcommands instead...
-    "command", choices=["build-fw", "build-img", "release", "build", "clean", "flash", "monitor", "run", "profile", "install"],
+    "command", choices=["build-sd", "build-fw", "build-img", "release", "build", "clean", "flash", "monitor", "run", "profile", "install"],
 )
 parser.add_argument(
     "apps", nargs="*", default="all", choices=["all"] + list(PROJECT_APPS.keys())
@@ -214,10 +239,14 @@ try:
         for app in apps:
             clean_app(app)
 
-    if command in ["build", "build-fw", "build-img", "release", "run", "profile", "install"]:
+    if command in ["build", "build-sd", "build-fw", "build-img", "release", "run", "profile", "install"]:
         print("=== Step: Building ===\n")
         for app in apps:
             build_app(app, args.target, command == "profile", args.no_networking, command == "release")
+
+    if command == "build-sd":
+        print("=== Step: Packing (SD apps) ===\n")
+        build_sd(apps, args.target)
 
     if command in ["build-fw", "release"]:
         print("=== Step: Packing ===\n")

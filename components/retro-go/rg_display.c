@@ -44,12 +44,10 @@ static inline uint16_t *lcd_get_buffer_ptr(int left, int top);
 
 #if RG_SCREEN_DRIVER == 0 || RG_SCREEN_DRIVER == 1 /* ILI9341/ST7789 */
 #include "drivers/display/ili9341.h"
-// #elif RG_SCREEN_DRIVER == 2 /* ESP_LCD */
-// #include "drivers/display/esp_lcd.h"
 #elif RG_SCREEN_DRIVER == 98 /* DO NOT USE, DEMO */
 #include "drivers/display/ili9341_buffered.h"
-#elif RG_SCREEN_DRIVER == 2 /* ST7796S i80 parallel */
-#include "drivers/display/st7789_i80.h"
+#elif RG_SCREEN_DRIVER == 2 /* ESP_LCD */
+#include "drivers/display/esp_lcd.h"
 #elif RG_SCREEN_DRIVER == 99
 #include "drivers/display/sdl2.h"
 #else

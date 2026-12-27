@@ -1,7 +1,7 @@
 set(COMPONENT_SRCDIRS ". drivers/audio fonts libs/netplay libs/lodepng")
 set(COMPONENT_ADD_INCLUDEDIRS ". libs/netplay libs/lodepng")
 if((IDF_VERSION_MAJOR EQUAL 5) AND (IDF_VERSION_MINOR GREATER 2)) # esp-idf 5.3+
-    set(COMPONENT_REQUIRES "spi_flash fatfs app_update json nvs_flash esp_adc esp_timer esp_psram esp_wifi esp_http_client esp_driver_ledc driver esp_lcd")
+    set(COMPONENT_REQUIRES "spi_flash fatfs app_update json nvs_flash esp_adc esp_timer esp_psram esp_wifi esp_http_client esp_driver_ledc driver")
 elseif(IDF_VERSION_MAJOR EQUAL 5) # esp-idf 5.0 - 5.2
     set(COMPONENT_REQUIRES "spi_flash fatfs app_update json nvs_flash esp_adc esp_timer esp_psram esp_wifi esp_http_client")
 else() # esp-idf 4.1 - 4.4
@@ -35,10 +35,6 @@ if(RG_ENABLE_PROFILING)
     component_compile_options(-DRG_ENABLE_PROFILING)
 endif()
 
-if(RG_PROJECT_VER)
-    component_compile_options(-DRG_PROJECT_VER="${RG_PROJECT_VER}")
-endif()
-
 if(RG_BUILD_RELEASE)
     component_compile_options(-DRG_BUILD_RELEASE=1)
 endif()
@@ -47,9 +43,13 @@ set(RG_BUILD_INFO "${RG_BUILD_TARGET}-${RG_BUILD_RELEASE} ${PROJECT_VER} SDK:${I
 string(TIMESTAMP RG_BUILD_TIME "%s")
 
 component_compile_options(-D${RG_BUILD_TARGET}=1)
-component_compile_options(-DRG_PROJECT_APP="${RG_PROJECT_APP}")
-component_compile_options(-DRG_BUILD_INFO="${RG_BUILD_INFO}")
-component_compile_options(-DRG_BUILD_TIME=${RG_BUILD_TIME})
+# Valores que mudam por app/build ficam so no rg_system.c (unico que os usa). Na linha de comando de todos
+# os arquivos eles tornariam cada .o diferente entre apps e impediriam o ccache de reaproveitar o core.
+set(RG_SYSTEM_DEFS "-DRG_PROJECT_APP=\"${RG_PROJECT_APP}\"" "-DRG_BUILD_INFO=\"${RG_BUILD_INFO}\"" "-DRG_BUILD_TIME=${RG_BUILD_TIME}")
+if(RG_PROJECT_VER)
+    list(APPEND RG_SYSTEM_DEFS "-DRG_PROJECT_VER=\"${RG_PROJECT_VER}\"")
+endif()
+set_source_files_properties(rg_system.c PROPERTIES COMPILE_OPTIONS "${RG_SYSTEM_DEFS}")
 
 message(STATUS "RG_PROJECT_APP: ${RG_PROJECT_APP}")
 message(STATUS "RG_PROJECT_VER: ${RG_PROJECT_VER}")

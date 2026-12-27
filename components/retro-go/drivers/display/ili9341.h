@@ -11,6 +11,100 @@ static spi_device_handle_t spi_dev;
 static QueueHandle_t spi_transactions;
 static QueueHandle_t spi_buffers;
 
+#if defined(RG_GPIO_TOUCH_SDA)
+#define LCD_TOUCH_OVERLAY 1
+#include "rg_touch_layout.h"
+static int ov_left, ov_top, ov_width, ov_y_offset;
+
+static inline uint16_t ov_swap16(uint16_t v) { return (v >> 8) | (v << 8); }
+
+// Mistura 50% (buffer em 565 big-endian, cor em formato normal)
+static inline uint16_t ov_blend(uint16_t bg_be, uint16_t fg)
+{
+    uint16_t bg = ov_swap16(bg_be);
+    return ov_swap16(((bg >> 1) & 0x7BEF) + ((fg >> 1) & 0x7BEF));
+}
+
+typedef struct { uint16_t *buf; int y0, y1; } ov_slice_t; // linhas [y0, y1) da tela contidas em buf
+
+static inline void ov_px(const ov_slice_t *sl, int x, int y, uint16_t color)
+{
+    if (y < sl->y0 || y >= sl->y1 || x < ov_left || x >= ov_left + ov_width)
+        return;
+    uint16_t *p = &sl->buf[(y - sl->y0) * ov_width + (x - ov_left)];
+    *p = ov_blend(*p, color);
+}
+
+static void ov_rect(const ov_slice_t *sl, int rx, int ry, int rw, int rh, uint16_t color)
+{
+    int ya = RG_MAX(ry, sl->y0), yb = RG_MIN(ry + rh, sl->y1);
+    int xa = RG_MAX(rx, ov_left), xb = RG_MIN(rx + rw, ov_left + ov_width);
+    for (int y = ya; y < yb; ++y)
+        for (int x = xa; x < xb; ++x)
+            ov_px(sl, x, y, color);
+}
+
+static void ov_circle(const ov_slice_t *sl, int cx, int cy, int r, uint16_t color)
+{
+    for (int y = RG_MAX(cy - r, sl->y0); y < RG_MIN(cy + r + 1, sl->y1); ++y)
+    {
+        int dy = y - cy, dx = 0;
+        while ((dx + 1) * (dx + 1) + dy * dy <= r * r)
+            dx++;
+        if (dy * dy > r * r)
+            continue;
+        for (int x = cx - dx; x <= cx + dx; ++x)
+            ov_px(sl, x, y, color);
+    }
+}
+
+static void ov_text(const ov_slice_t *sl, int x, int y, const char *text, int scale, uint16_t color)
+{
+    if (y + 7 * scale <= sl->y0 || y >= sl->y1)
+        return; // texto fora desta fatia
+    for (; *text; ++text, x += 6 * scale)
+    {
+        const uint8_t *g = tl_glyph(*text);
+        if (!g)
+            continue;
+        for (int row = 0; row < 7; ++row)
+            for (int col = 0; col < 5; ++col)
+                if (g[row] & (0x10 >> col))
+                    ov_rect(sl, x + col * scale, y + row * scale, scale, scale, color);
+    }
+}
+
+static void ov_draw(uint16_t *buf, int slice_y, int slice_h)
+{
+    const ov_slice_t sl = {buf, slice_y, slice_y + slice_h};
+    const uint32_t on = rg_touch_pressed;
+    const uint16_t idle = 0x7BEF, lit = 0xFFFF, white = 0xFFFF;
+
+    // D-pad: cruz sem sobreposicao (4 bracos + centro), o braco pressionado acende
+    const int cx = TL_DPAD_CX, cy = TL_DPAD_CY, hw = TL_DPAD_ARM_W / 2, L = TL_DPAD_ARM_L;
+    ov_rect(&sl, cx - hw, cy - L, TL_DPAD_ARM_W, L - hw, (on & RG_KEY_UP)    ? lit : idle);
+    ov_rect(&sl, cx - hw, cy + hw, TL_DPAD_ARM_W, L - hw, (on & RG_KEY_DOWN)  ? lit : idle);
+    ov_rect(&sl, cx - L, cy - hw, L - hw, TL_DPAD_ARM_W, (on & RG_KEY_LEFT)  ? lit : idle);
+    ov_rect(&sl, cx + hw, cy - hw, L - hw, TL_DPAD_ARM_W, (on & RG_KEY_RIGHT) ? lit : idle);
+    ov_rect(&sl, cx - hw, cy - hw, TL_DPAD_ARM_W, TL_DPAD_ARM_W, idle);
+
+    // A e B
+    ov_circle(&sl, TL_A_CX, TL_A_CY, TL_ACTION_R, (on & RG_KEY_A) ? lit : 0x07E0);
+    ov_circle(&sl, TL_B_CX, TL_B_CY, TL_ACTION_R, (on & RG_KEY_B) ? lit : 0xF800);
+    ov_text(&sl, TL_A_CX - 5, TL_A_CY - 7, "A", 2, white);
+    ov_text(&sl, TL_B_CX - 5, TL_B_CY - 7, "B", 2, white);
+
+    // SELECT / START / MENU
+    for (size_t i = 0; i < TL_PILL_COUNT; ++i)
+    {
+        const tl_pill_t *p = &tl_pills[i];
+        ov_rect(&sl, p->x, p->y, p->w, p->h, (on & p->key) ? lit : 0x39E7);
+        int tw = (int)strlen(p->label) * 6 - 1;
+        ov_text(&sl, p->x + (p->w - tw) / 2, p->y + (p->h - 7) / 2, p->label, 1, white);
+    }
+}
+#endif
+
 #define SPI_TRANSACTION_COUNT (10)
 #define SPI_BUFFER_COUNT      (5)
 #define SPI_BUFFER_LENGTH     (LCD_BUFFER_LENGTH * 2)
@@ -174,6 +268,13 @@ static void lcd_set_window(int left, int top, int width, int height)
     if (left < 0 || top < 0 || right >= display.screen.real_width || bottom >= display.screen.real_height)
         RG_LOGW("Bad lcd window (x0=%d, y0=%d, x1=%d, y1=%d)\n", left, top, right, bottom);
 
+#ifdef LCD_TOUCH_OVERLAY
+    ov_left = left;
+    ov_top = top;
+    ov_width = width;
+    ov_y_offset = 0;
+#endif
+
     ILI9341_CMD(0x2A, left >> 8, left & 0xff, right >> 8, right & 0xff); // Horiz
     ILI9341_CMD(0x2B, top >> 8, top & 0xff, bottom >> 8, bottom & 0xff); // Vert
     ILI9341_CMD(0x2C);                                                   // Memory write
@@ -188,7 +289,14 @@ static inline uint16_t *lcd_get_buffer(size_t length)
 static inline void lcd_send_buffer(uint16_t *buffer, size_t length)
 {
     if (length > 0)
+    {
+#ifdef LCD_TOUCH_OVERLAY
+        int slice_h = length / ov_width;
+        ov_draw(buffer, ov_top + ov_y_offset, slice_h);
+        ov_y_offset += slice_h;
+#endif
         spi_queue_transaction(buffer, length * sizeof(*buffer), 3);
+    }
     else
         spi_give_buffer(buffer);
 }
